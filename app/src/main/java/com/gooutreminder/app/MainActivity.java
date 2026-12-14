@@ -58,7 +58,7 @@ public final class MainActivity extends Activity {
     private static final int REQUEST_SETTINGS = 13;
 
     private enum Action {
-        NONE, SET_HOME, START_MONITORING
+        NONE, SET_HOME, START_MONITORING, TEST
     }
 
     private final Set<String> checkedItems = new HashSet<>();
@@ -71,6 +71,7 @@ public final class MainActivity extends Activity {
 
     private Action pendingAction = Action.NONE;
     private String departureId;
+    private String place = HomeSettings.DEFAULT;
     private boolean bringChecklistIntoView;
     private Integer restoredScrollPosition;
     private ScrollView scroll;
@@ -92,6 +93,8 @@ public final class MainActivity extends Activity {
             pendingAction = Action.values()[state.getInt("pending_action")];
             restoredScrollPosition = state.getInt("scroll_position");
         }
+        if (state != null) place = state.getString("place", HomeSettings.DEFAULT);
+        GoOutService.createNotificationChannels(this);
         setupLayout();
         readNotificationIntent(getIntent());
         render();
@@ -131,6 +134,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onSaveInstanceState(Bundle state) {
         state.putStringArrayList("checked_items", new ArrayList<>(checkedItems));
+        state.putString("place", place);
         state.putString("departure_id", departureId);
         state.putInt("pending_action", pendingAction.ordinal());
         state.putInt("scroll_position", scroll.getScrollY());
@@ -141,6 +145,8 @@ public final class MainActivity extends Activity {
         if (intent == null || !intent.getBooleanExtra(GoOutService.EXTRA_SHOW_CHECKLIST, false)) {
             return;
         }
+        String destination = intent.getStringExtra("place");
+        if (HomeSettings.places(this).contains(destination)) place = destination;
         String incomingId = intent.getStringExtra(GoOutService.EXTRA_DEPARTURE_ID);
         if (incomingId == null || !incomingId.equals(departureId)) {
             checkedItems.clear();
@@ -210,15 +216,15 @@ public final class MainActivity extends Activity {
 
     private void render() {
         int oldPosition = restoredScrollPosition != null ? restoredScrollPosition : scroll.getScrollY();
-        String home = HomeSettings.getHomeSsid(this);
+        boolean configured = HomeSettings.configured(this);
         boolean running = GoOutService.isRunning();
-        List<String> items = HomeSettings.getItems(this);
+        List<String> items = HomeSettings.getItems(this, place);
         checkedItems.retainAll(items);
         content.removeAllViews();
 
         content.addView(header());
-        addSection(content, monitorCard(home, running), 22);
-        wifiSection = wifiCard(home, running);
+        addSection(content, monitorCard(configured, running), 22);
+        wifiSection = wifiCard();
         addSection(content, wifiSection, 14);
         checklistSection = itemsSection(items);
         addSection(content, checklistSection, 25);
@@ -249,7 +255,7 @@ public final class MainActivity extends Activity {
         TextView title = text("出门提醒", 34, INK, true);
         title.setAccessibilityHeading(true);
         words.addView(title);
-        addSection(words, text("离开家中 Wi‑Fi 并切到移动数据时，提醒你带齐物品。", 14, MUTED, false), 7);
+        addSection(words, text("离开已绑定的 Wi‑Fi，切到流量后提醒。", 14, MUTED, false), 7);
         View mark = new DepartureMark(this);
         LinearLayout.LayoutParams badge = new LinearLayout.LayoutParams(dp(51), dp(51));
         badge.setMarginStart(dp(14));
@@ -258,7 +264,7 @@ public final class MainActivity extends Activity {
         return header;
     }
 
-    private View monitorCard(String home, boolean running) {
+    private View monitorCard(boolean configured, boolean running) {
         LinearLayout card = column();
         card.setPadding(dp(18), dp(16), dp(18), dp(16));
         card.setBackground(shape(TEAL, 23, Color.TRANSPARENT));
@@ -275,7 +281,7 @@ public final class MainActivity extends Activity {
         status.addView(label);
         card.addView(status);
 
-        String message = monitorMessage(home, running);
+        String message = monitorMessage(configured, running);
         addSection(card, text(message, 14, LIGHT_ON_TEAL, false), 7);
 
         Button toggle = button(running ? "停止监测" : "开启自动提醒", MINT, TEAL, Color.TRANSPARENT);
@@ -283,51 +289,143 @@ public final class MainActivity extends Activity {
             if (GoOutService.isRunning()) {
                 GoOutService.stop(this);
                 render();
-            } else if (HomeSettings.getHomeSsid(this).isEmpty()) {
+            } else if (!configured) {
                 scrollTo(wifiSection);
-                toast("请先设置家庭 Wi‑Fi。");
+                toast("请先设置地点 Wi‑Fi。");
             } else {
                 begin(Action.START_MONITORING);
             }
         });
         addSection(card, toggle, 14);
+        Button options = button(GoOutService.MODES[GoOutService.mode(this)] + "  ·  提醒设置", TEAL, Color.WHITE, Color.TRANSPARENT);
+        options.setOnClickListener(view -> alertOptions());
+        addSection(card, options, 3);
         return card;
     }
 
-    private String monitorMessage(String home, boolean running) {
+    private String monitorMessage(boolean configured, boolean running) {
         if (running) {
-            return "通知栏会显示运行状态，你可以随时停止。";
+            if (!GoOutService.notificationsAvailable(this)) return "通知已被关闭，请在提醒设置中开启。";
+            return GoOutService.canRestore(this) ? "锁屏持续监测 · 已授权开机恢复" : "锁屏持续监测 · 可在提醒设置中启用开机恢复";
         }
-        if (home.isEmpty()) {
-            return "先设置家庭 Wi‑Fi，再开启自动提醒。";
+        if (!configured) {
+            return "先设置地点 Wi‑Fi，再开启自动提醒。";
         }
         if (!WifiConnection.hasRequiredPermissions(this) || !WifiConnection.isLocationEnabled(this)) {
-            return "开启时需要允许读取家庭 Wi‑Fi 名称。";
+            return "开启时需要允许读取地点 Wi‑Fi 名称。";
         }
         if (!GoOutService.notificationsAvailable(this)) {
             return "开启时需要允许出门提醒通知。";
         }
-        return "开启后，锁屏时也会监听网络切换。";
+        return GoOutService.wanted(this) ? "监测已中断，请重新开启。" : "开启后，锁屏时也能收到提醒。";
     }
 
-    private View wifiCard(String home, boolean running) {
-        LinearLayout card = column();
-        card.setPadding(dp(16), dp(14), dp(16), dp(15));
-        card.setBackground(shape(PAPER, 20, BORDER));
-        TextView title = text("家庭 Wi‑Fi", 18, INK, true);
-        title.setAccessibilityHeading(true);
-        card.addView(title);
-        String label = home.isEmpty() ? "尚未设置。连接家里的 Wi‑Fi 后即可保存。" : home;
-        addSection(card, text(label, 14, MUTED, !home.isEmpty()), 6);
+    private void alertOptions() {
+        android.app.NotificationManager manager = getSystemService(android.app.NotificationManager.class);
+        android.app.NotificationChannel channel = manager.getNotificationChannel(GoOutService.channel(this));
+        boolean quiet = manager.getCurrentInterruptionFilter() != android.app.NotificationManager.INTERRUPTION_FILTER_ALL;
+        String hint = quiet && !channel.canBypassDnd() ? "免打扰已开启，声音和震动可能被拦截" : "提醒设置";
+        String[] actions = {"提醒方式 · " + GoOutService.MODES[GoOutService.mode(this)],
+                "发送试提醒", "声音、悬浮通知与免打扰例外", "系统免打扰设置",
+                GoOutService.canRestore(this) ? "开机恢复 · 已授权" : "开启重启后自动恢复", "后台运行与电池设置"};
+        new AlertDialog.Builder(this).setTitle(hint).setItems(actions, (dialog, index) -> {
+            switch (index) {
+                case 0:
+                    new AlertDialog.Builder(this).setTitle("提醒方式")
+                            .setSingleChoiceItems(GoOutService.MODES, GoOutService.mode(this), (choice, mode) -> {
+                                HomeSettings.preferences(this).edit().putInt("mode", mode).apply();
+                                choice.dismiss();
+                                render();
+                                alertOptions();
+                            }).show();
+                    break;
+                case 1:
+                    begin(Action.TEST);
+                    break;
+                case 2:
+                    openSettings(new Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
+                            .putExtra(Settings.EXTRA_APP_PACKAGE, getPackageName())
+                            .putExtra(Settings.EXTRA_CHANNEL_ID, channel.getId()));
+                    break;
+                case 3:
+                    openSettings(new Intent("android.settings.ZEN_MODE_SETTINGS"));
+                    break;
+                case 4:
+                    explain("重启后恢复监测", "请在权限 → 位置信息中选择「始终允许」。重启解锁后，安卓需要此授权才能在后台识别已绑定的 Wi‑Fi。仅在自动提醒开启时恢复。", "打开设置", this::openAppSettings);
+                    break;
+                case 5:
+                    explain("保持后台运行", "如果锁屏后收不到提醒，请在应用的电池或启动管理中允许后台活动和自启动。", "应用信息", this::openAppSettings);
+                    break;
+            }
+        }).show();
+    }
 
-        if (running) {
-            addSection(card, text("停止监测后可以更换家庭网络。", 13, MUTED, false), 6);
-        } else {
-            Button bind = button("使用当前 Wi‑Fi", PAPER, TEAL, BORDER);
-            bind.setOnClickListener(view -> begin(Action.SET_HOME));
-            addSection(card, bind, 11);
+    private void selectPlace(String name) {
+        if (!name.equals(place)) checkedItems.clear();
+        place = name;
+        render();
+    }
+
+    private void choosePlace() {
+        List<String> names = HomeSettings.places(this);
+        names.add("＋ 添加地点");
+        new AlertDialog.Builder(this).setTitle("切换地点和清单")
+                .setItems(names.toArray(new String[0]), (dialog, index) -> {
+                    if (index < names.size() - 1) {
+                        selectPlace(names.get(index));
+                        return;
+                    }
+                    EditText input = new EditText(this);
+                    input.setSingleLine();
+                    input.setHint("例如 公司、学校");
+                    new AlertDialog.Builder(this).setTitle("添加地点").setView(input)
+                            .setNegativeButton("取消", null).setPositiveButton("保存", (prompt, which) -> {
+                                String name = input.getText().toString().trim();
+                                if (HomeSettings.addPlace(this, name)) selectPlace(name);
+                                else toast("请输入未使用的地点名称");
+                            }).show();
+                }).show();
+    }
+
+    private View wifiCard() {
+        LinearLayout card = column();
+        card.setPadding(dp(14), dp(10), dp(14), dp(10));
+        card.setBackground(shape(PAPER, 20, BORDER));
+        Button switcher = button(place + "  ·  切换或添加地点  ▾", PAPER, TEAL, Color.TRANSPARENT);
+        switcher.setOnClickListener(view -> choosePlace());
+        addSection(card, switcher, 0);
+        Set<String> networks = HomeSettings.networks(this, place);
+        for (String ssid : networks) {
+            Button remove = button(ssid + "   ×", PAPER, MUTED, BORDER);
+            remove.setOnClickListener(view -> new AlertDialog.Builder(this)
+                    .setMessage("解除绑定「" + ssid + "」？").setNegativeButton("取消", null)
+                    .setPositiveButton("解除绑定", (dialog, index) -> {
+                        networks.remove(ssid);
+                        HomeSettings.setNetworks(this, place, networks);
+                        refreshNetworks();
+                    }).show());
+            addSection(card, remove, 4);
+        }
+        Button bind = button("＋ 绑定当前 Wi‑Fi", MINT, TEAL, Color.TRANSPARENT);
+        bind.setOnClickListener(view -> begin(Action.SET_HOME));
+        addSection(card, bind, 6);
+        if (!place.equals(HomeSettings.DEFAULT)) {
+            Button delete = button("删除地点", PAPER, MUTED, Color.TRANSPARENT);
+            delete.setOnClickListener(view -> new AlertDialog.Builder(this)
+                    .setMessage("删除「" + place + "」及其网络和清单？")
+                    .setNegativeButton("取消", null).setPositiveButton("删除", (dialog, index) -> {
+                        HomeSettings.removePlace(this, place);
+                        selectPlace(HomeSettings.DEFAULT);
+                        refreshNetworks();
+                    }).show());
+            addSection(card, delete, 0);
         }
         return card;
+    }
+
+    private void refreshNetworks() {
+        if (!HomeSettings.configured(this)) GoOutService.stop(this);
+        render();
     }
 
     private View itemsSection(List<String> items) {
@@ -336,7 +434,7 @@ public final class MainActivity extends Activity {
         heading.setGravity(Gravity.CENTER_VERTICAL);
         LinearLayout labels = column();
         heading.addView(labels, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-        TextView title = text("随身物品", 22, INK, true);
+        TextView title = text(place + "清单", 22, INK, true);
         title.setAccessibilityHeading(true);
         labels.addView(title);
         checklistProgress = text("", 13, MUTED, false);
@@ -444,7 +542,7 @@ public final class MainActivity extends Activity {
 
     private boolean saveItem(String existing, EditText input) {
         String name = input.getText().toString().trim();
-        List<String> items = new ArrayList<>(HomeSettings.getItems(this));
+        List<String> items = new ArrayList<>(HomeSettings.getItems(this, place));
         if (name.isEmpty()) {
             input.setError("请输入物品名称。");
             return false;
@@ -462,16 +560,16 @@ public final class MainActivity extends Activity {
                 checkedItems.add(name);
             }
         }
-        HomeSettings.setItems(this, items);
+        HomeSettings.setItems(this, place, items);
         render();
         return true;
     }
 
     private void removeItem(String item) {
-        List<String> items = new ArrayList<>(HomeSettings.getItems(this));
+        List<String> items = new ArrayList<>(HomeSettings.getItems(this, place));
         items.remove(item);
         checkedItems.remove(item);
-        HomeSettings.setItems(this, items);
+        HomeSettings.setItems(this, place, items);
         render();
     }
 
@@ -484,57 +582,62 @@ public final class MainActivity extends Activity {
         if (pendingAction == Action.NONE) {
             return;
         }
-        if (!WifiConnection.hasRequiredPermissions(this)) {
-            explain("识别家庭 Wi‑Fi", "安卓需要精确位置权限才能读取 Wi‑Fi 名称。App 用网络切换判断出门。",
+        if (pendingAction != Action.TEST && !WifiConnection.hasRequiredPermissions(this)) {
+            explain("识别地点 Wi‑Fi", "安卓需要精确位置权限才能读取 Wi‑Fi 名称。App 用网络切换判断出门。",
                     "继续授权", () -> requestPermissions(new String[]{Manifest.permission.ACCESS_FINE_LOCATION,
                             Manifest.permission.ACCESS_COARSE_LOCATION}, REQUEST_LOCATION));
             return;
         }
-        if (!WifiConnection.isLocationEnabled(this)) {
+        if (pendingAction != Action.TEST && !WifiConnection.isLocationEnabled(this)) {
             explain("开启系统位置信息", "开启系统位置信息后，安卓才能提供当前 Wi‑Fi 名称。",
                     "打开设置", () -> openSettings(new Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS)));
             return;
         }
-        if (pendingAction == Action.START_MONITORING && Build.VERSION.SDK_INT >= 33
+        if (pendingAction != Action.SET_HOME && Build.VERSION.SDK_INT >= 33
                 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
             explain("允许提醒通知", "开启通知后，锁屏时可以收到物品提醒，通知栏也会显示运行状态。",
                     "继续授权", () -> requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, REQUEST_NOTIFICATION));
             return;
         }
-        if (pendingAction == Action.START_MONITORING && !GoOutService.notificationsAvailable(this)) {
+        if (pendingAction != Action.SET_HOME && !GoOutService.notificationsAvailable(this)) {
             explain("开启通知", "请在系统设置中开启出门提醒和监测状态通知。", "打开设置", this::openNotificationSettings);
             return;
         }
 
         Action action = pendingAction;
         pendingAction = Action.NONE;
-        if (action == Action.SET_HOME) {
+        if (action == Action.TEST) {
+            GoOutService.notifyDeparture(this, place, true);
+        } else if (action == Action.SET_HOME) {
             saveHomeNetwork();
         } else if (!GoOutService.start(this)) {
-            toast("暂时无法开启，请检查家庭 Wi‑Fi 和通知设置。");
+            toast("暂时无法开启，请检查地点 Wi‑Fi 和通知设置。");
         }
         render();
     }
 
     private void saveHomeNetwork() {
-        if (GoOutService.isRunning()) {
-            toast("停止监测后可以更换家庭网络。");
-            return;
-        }
         String ssid = WifiConnection.readConnectedSsid(this);
         if (ssid.isEmpty()) {
             toast("请先连接要设为家庭网络的 Wi‑Fi。");
             return;
         }
-        HomeSettings.setHomeSsid(this, ssid);
-        toast("已保存家庭 Wi‑Fi。");
+        String bound = HomeSettings.lookup(this, ssid);
+        if (!bound.isEmpty()) {
+            toast("这个 Wi‑Fi 已绑定到" + bound);
+            return;
+        }
+        Set<String> networks = HomeSettings.networks(this, place);
+        networks.add(ssid);
+        HomeSettings.setNetworks(this, place, networks);
+        toast("已保存地点 Wi‑Fi。");
     }
 
     @Override
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] results) {
         super.onRequestPermissionsResult(requestCode, permissions, results);
         if (requestCode == REQUEST_LOCATION && !WifiConnection.hasRequiredPermissions(this)) {
-            explain("允许精确位置权限", "请在出门提醒的权限设置中允许精确位置，以识别家庭 Wi‑Fi。",
+            explain("允许精确位置权限", "请在出门提醒的权限设置中允许精确位置，以识别地点 Wi‑Fi。",
                     "打开设置", this::openAppSettings);
         } else if (requestCode == REQUEST_NOTIFICATION && Build.VERSION.SDK_INT >= 33
                 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {

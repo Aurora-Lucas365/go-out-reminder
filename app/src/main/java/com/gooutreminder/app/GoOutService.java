@@ -36,7 +36,25 @@ public final class GoOutService extends Service {
     static final String EXTRA_DEPARTURE_ID = "departure_id";
     private static final String ACTION_STOP = "com.gooutreminder.app.STOP_MONITORING";
     private static final String MONITOR_CHANNEL = "monitoring";
-    private static final String DEPARTURE_CHANNEL = "departure_alerts";
+    static final String[] MODES = {"静默通知", "仅震动", "铃声和震动"};
+    private static final String[] CHANNELS = {"quiet_v2", "vibrate_v2", "sound_v2"};
+
+    static int mode(Context context) {
+        return HomeSettings.preferences(context).getInt("mode", 2);
+    }
+
+    static String channel(Context context) {
+        return CHANNELS[mode(context)];
+    }
+
+    static boolean wanted(Context context) {
+        return HomeSettings.preferences(context).getBoolean("enabled", false);
+    }
+
+    static boolean canRestore(Context context) {
+        return context.checkSelfPermission(Manifest.permission.ACCESS_BACKGROUND_LOCATION)
+                == PackageManager.PERMISSION_GRANTED;
+    }
     private static final String TAG = "GoOutReminder";
     private static final int ONGOING_NOTIFICATION = 1;
     private static final int DEPARTURE_NOTIFICATION = 2;
@@ -60,7 +78,7 @@ public final class GoOutService extends Service {
     private ConnectivityManager.NetworkCallback wifiCallback;
     private ConnectivityManager.NetworkCallback routeCallback;
     private PowerManager.WakeLock confirmationWakeLock;
-    private String homeSsid;
+    private String leavingPlace;
     private Network defaultNetwork;
     private NetworkCapabilities defaultCapabilities;
     private long departureStartedAt;
@@ -74,6 +92,7 @@ public final class GoOutService extends Service {
         }
         try {
             context.startForegroundService(new Intent(context, GoOutService.class));
+            HomeSettings.preferences(context).edit().putBoolean("enabled", true).apply();
             return true;
         } catch (SecurityException | IllegalStateException unavailable) {
             Log.w(TAG, "Foreground monitoring could not be started", unavailable);
@@ -82,6 +101,7 @@ public final class GoOutService extends Service {
     }
 
     static void stop(Context context) {
+        HomeSettings.preferences(context).edit().putBoolean("enabled", false).apply();
         context.stopService(new Intent(context, GoOutService.class));
     }
 
@@ -100,7 +120,7 @@ public final class GoOutService extends Service {
             return false;
         }
         return channelEnabled(notifications, MONITOR_CHANNEL)
-                && channelEnabled(notifications, DEPARTURE_CHANNEL);
+                && channelEnabled(notifications, channel(context));
     }
 
     private static boolean channelEnabled(NotificationManager manager, String id) {
@@ -109,7 +129,7 @@ public final class GoOutService extends Service {
     }
 
     private static boolean canMonitor(Context context) {
-        return !HomeSettings.getHomeSsid(context).isEmpty()
+        return HomeSettings.configured(context)
                 && WifiConnection.hasRequiredPermissions(context)
                 && WifiConnection.isLocationEnabled(context)
                 && notificationsAvailable(context);
@@ -118,15 +138,19 @@ public final class GoOutService extends Service {
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent != null && ACTION_STOP.equals(intent.getAction())) {
+            HomeSettings.preferences(this).edit().putBoolean("enabled", false).apply();
             stopSelf(startId);
             return START_NOT_STICKY;
         }
         if (running) {
+            return START_STICKY;
+        }
+        if (intent == null && !wanted(this)) {
+            stopSelf(startId);
             return START_NOT_STICKY;
         }
-        homeSsid = HomeSettings.getHomeSsid(this);
         try {
-            createNotificationChannels();
+            createNotificationChannels(this);
             startForeground(ONGOING_NOTIFICATION, makeOngoingNotification(),
                     ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION);
             if (!canMonitor(this)) {
@@ -150,6 +174,7 @@ public final class GoOutService extends Service {
             }
             locationReceiverRegistered = true;
             publishStatus(true);
+            return START_STICKY;
         } catch (SecurityException | IllegalStateException unavailable) {
             Log.w(TAG, "Network monitoring is unavailable", unavailable);
             publishStatus(false);
@@ -223,7 +248,7 @@ public final class GoOutService extends Service {
                 return;
             }
             String previous = wifiSsids.put(network, ssid);
-            if (homeSsid.equals(ssid)) {
+            if (!HomeSettings.lookup(GoOutService.this, ssid).isEmpty()) {
                 departurePending = false;
             } else {
                 recordHomeLoss(previous);
@@ -239,7 +264,10 @@ public final class GoOutService extends Service {
     }
 
     private void recordHomeLoss(String previousSsid) {
-        if (homeSsid.equals(previousSsid) && !wifiSsids.containsValue(homeSsid)) {
+        if (previousSsid == null || !wifiSsids.isEmpty()) return;
+        String place = HomeSettings.lookup(this, previousSsid);
+        if (!place.isEmpty()) {
+            leavingPlace = place;
             departurePending = true;
             departureStartedAt = SystemClock.elapsedRealtime();
         }
@@ -274,11 +302,11 @@ public final class GoOutService extends Service {
         }
         // The old Wi-Fi route may still be reported while the two network callbacks catch up.
         String ssid = wifiSsids.get(defaultNetwork);
-        if (ssid != null && !homeSsid.equals(ssid)) {
+        if (ssid != null) {
             return true;
         }
         return defaultCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
-                && !wifiSsids.isEmpty() && !wifiSsids.containsValue(homeSsid);
+                && !wifiSsids.isEmpty();
     }
 
     private boolean switchWindowExpired() {
@@ -304,8 +332,9 @@ public final class GoOutService extends Service {
                 stopSelf();
                 return;
             }
-            if (!homeSsid.equals(WifiConnection.readConnectedSsid(this))) {
-                notifyDeparture();
+            if (WifiConnection.readConnectedSsid(this).isEmpty()
+                    && !HomeSettings.networks(this, leavingPlace).isEmpty()) {
+                notifyDeparture(this, leavingPlace, false);
             }
         } finally {
             releaseWakeLock();
@@ -326,17 +355,21 @@ public final class GoOutService extends Service {
         }
     }
 
-    private void createNotificationChannels() {
-        NotificationManager notifications = getSystemService(NotificationManager.class);
+    static void createNotificationChannels(Context context) {
+        NotificationManager notifications = context.getSystemService(NotificationManager.class);
         NotificationChannel monitor = new NotificationChannel(
                 MONITOR_CHANNEL, "出门监测状态", NotificationManager.IMPORTANCE_LOW);
         monitor.setDescription("自动出门提醒开启期间的常驻通知");
         monitor.setShowBadge(false);
-        NotificationChannel departure = new NotificationChannel(
-                DEPARTURE_CHANNEL, "出门物品提醒", NotificationManager.IMPORTANCE_DEFAULT);
-        departure.setDescription("离开家中 Wi-Fi 并切换到移动数据时提醒");
         notifications.createNotificationChannel(monitor);
-        notifications.createNotificationChannel(departure);
+        for (int i = 0; i < MODES.length; i++) {
+            NotificationChannel alert = new NotificationChannel(CHANNELS[i], "出门 · " + MODES[i],
+                    i == 0 ? NotificationManager.IMPORTANCE_LOW : NotificationManager.IMPORTANCE_HIGH);
+            if (i != 2) alert.setSound(null, null);
+            if (i != 0) alert.setVibrationPattern(new long[]{0, 450, 200, 650});
+            alert.enableVibration(i != 0);
+            notifications.createNotificationChannel(alert);
+        }
     }
 
     private Notification makeOngoingNotification() {
@@ -346,9 +379,8 @@ public final class GoOutService extends Service {
         return new Notification.Builder(this, MONITOR_CHANNEL)
                 .setSmallIcon(R.drawable.ic_reminder)
                 .setContentTitle("出门提醒运行中")
-                .setContentText("断开家中 Wi-Fi 并切到移动数据时提醒")
-                .setContentIntent(openApp(false))
-                .setDeleteIntent(stopMonitoring)
+                .setContentText("离开已绑定的 Wi-Fi 并切到流量时提醒")
+                .setContentIntent(openApp(this, null))
                 .setOngoing(true)
                 .setOnlyAlertOnce(true)
                 .setShowWhen(false)
@@ -358,32 +390,34 @@ public final class GoOutService extends Service {
                 .build();
     }
 
-    private void notifyDeparture() {
-        List<String> items = HomeSettings.getItems(this);
+    static void notifyDeparture(Context context, String place, boolean test) {
+        List<String> items = HomeSettings.getItems(context, place);
         String message = items.isEmpty()
                 ? "点开通知，设置你的随身物品清单"
                 : String.join("、", items);
-        Notification reminder = new Notification.Builder(this, DEPARTURE_CHANNEL)
+        Notification reminder = new Notification.Builder(context, channel(context))
                 .setSmallIcon(R.drawable.ic_reminder)
-                .setContentTitle("出门带齐随身物品")
+                .setContentTitle((test ? "试提醒 · " : "离开" ) + place + "，别忘了带")
                 .setContentText(message)
                 .setStyle(new Notification.BigTextStyle().bigText(message))
-                .setContentIntent(openApp(true))
+                .setContentIntent(openApp(context, place))
                 .setCategory(Notification.CATEGORY_REMINDER)
                 .setVisibility(Notification.VISIBILITY_PRIVATE)
                 .setAutoCancel(true)
                 .build();
-        getSystemService(NotificationManager.class).notify(DEPARTURE_NOTIFICATION, reminder);
+        context.getSystemService(NotificationManager.class).notify(test ? 3 : DEPARTURE_NOTIFICATION, reminder);
     }
 
-    private PendingIntent openApp(boolean checklist) {
-        Intent launch = new Intent(this, MainActivity.class)
+    private static PendingIntent openApp(Context context, String place) {
+        Intent launch = new Intent(context, MainActivity.class)
                 .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
-        if (checklist) {
+        if (place != null) {
+            launch.setData(new android.net.Uri.Builder().scheme("goout").authority("check").appendPath(place).build());
+            launch.putExtra("place", place);
             launch.putExtra(EXTRA_SHOW_CHECKLIST, true);
             launch.putExtra(EXTRA_DEPARTURE_ID, UUID.randomUUID().toString());
         }
-        return PendingIntent.getActivity(this, checklist ? 2 : 1, launch,
+        return PendingIntent.getActivity(context, place != null ? 2 : 1, launch,
                 PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
     }
 
